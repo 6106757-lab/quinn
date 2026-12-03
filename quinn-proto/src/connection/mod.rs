@@ -4260,7 +4260,7 @@ const KEY_UPDATE_MARGIN: u64 = 10_000;
 /// the full handshake (including the key share) intact while avoiding the
 /// burst. 200µs is well above the ~19µs burst interval that was observed to
 /// fail, and far below the 10ms inter-packet delay that measured worse.
-const MIN_INITIAL_DATAGRAM_GAP: Duration = Duration::from_micros(200);
+const MIN_INITIAL_DATAGRAM_GAP: Duration = Duration::from_micros(1000);
 
 #[derive(Default)]
 struct SentFrames {
