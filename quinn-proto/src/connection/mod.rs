@@ -12,7 +12,7 @@ use frame::StreamMetaVec;
 
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use thiserror::Error;
-use tracing::{debug, error, trace, trace_span, warn};
+use tracing::{debug, error, info, trace, trace_span, warn};
 
 use crate::{
     Dir, Duration, EndpointConfig, Frame, Instant, MAX_CID_SIZE, MAX_STREAM_COUNT,
@@ -587,11 +587,15 @@ impl Connection {
             // sits outside the congestion-control block below because
             // Initial CRYPTO data may not count as ack-eliciting there.
             if space_id == SpaceId::Initial {
+                info!(
+                    "initial pacing: check, initial_tx_at={:?}, now={:?}",
+                    self.initial_tx_at, now
+                );
                 if let Some(last) = self.initial_tx_at {
                     if let Some(at) = last.checked_add(MIN_INITIAL_DATAGRAM_GAP) {
                         if at > now {
                             self.timers.set(Timer::Pacing, at);
-                            trace!("blocked by initial pacing");
+                            info!("blocked by initial pacing");
                             break;
                         }
                     }
@@ -747,6 +751,7 @@ impl Connection {
                     // Initial datagram is paced apart from it.
                     if space_id == SpaceId::Initial {
                         self.initial_tx_at = Some(now);
+                        info!("initial pacing: recorded Initial tx at {:?}", now);
                     }
 
                     if num_datagrams == 1 {
