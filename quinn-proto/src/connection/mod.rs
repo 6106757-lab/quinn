@@ -580,6 +580,24 @@ impl Connection {
                 continue;
             }
 
+            // Pace Initial datagrams apart. A large ClientHello spans two
+            // Initial datagrams; sent back-to-back they form a micro-burst
+            // whose tail some cellular/NAT paths drop. Keep the full
+            // ClientHello and separate the datagrams instead. This check
+            // sits outside the congestion-control block below because
+            // Initial CRYPTO data may not count as ack-eliciting there.
+            if space_id == SpaceId::Initial {
+                if let Some(last) = self.initial_tx_at {
+                    if let Some(at) = last.checked_add(MIN_INITIAL_DATAGRAM_GAP) {
+                        if at > now {
+                            self.timers.set(Timer::Pacing, at);
+                            trace!("blocked by initial pacing");
+                            break;
+                        }
+                    }
+                }
+            }
+
             let mut ack_eliciting = !self.spaces[space_id].pending.is_empty(&self.streams)
                 || self.spaces[space_id].ping_pending
                 || self.spaces[space_id].immediate_ack_pending;
@@ -655,23 +673,6 @@ impl Connection {
                         // blocking loss probes queued for higher spaces.
                         trace!("blocked by congestion control");
                         continue;
-                    }
-
-                    // Pace Initial datagrams apart. A large ClientHello spans two
-                    // Initial datagrams; sent back-to-back they form a micro-burst
-                    // whose tail some cellular/NAT paths drop. Keep the full
-                    // ClientHello and separate the datagrams instead.
-                    if space_id == SpaceId::Initial {
-                        if let Some(last) = self.initial_tx_at {
-                            if let Some(at) = last.checked_add(MIN_INITIAL_DATAGRAM_GAP) {
-                                if at > now {
-                                    self.timers.set(Timer::Pacing, at);
-                                    congestion_blocked = true;
-                                    trace!("blocked by initial pacing");
-                                    break;
-                                }
-                            }
-                        }
                     }
 
                     // Check whether the next datagram is blocked by pacing
