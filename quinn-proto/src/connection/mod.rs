@@ -587,10 +587,6 @@ impl Connection {
             // sits outside the congestion-control block below because
             // Initial CRYPTO data may not count as ack-eliciting there.
             if space_id == SpaceId::Initial {
-                info!(
-                    "initial pacing: check, initial_tx_at={:?}, now={:?}",
-                    self.initial_tx_at, now
-                );
                 if let Some(last) = self.initial_tx_at {
                     if let Some(at) = last.checked_add(MIN_INITIAL_DATAGRAM_GAP) {
                         if at > now {
@@ -745,13 +741,16 @@ impl Connection {
                         builder.pad_to(segment_size as u16);
                     }
 
+                    // The builder owns the packet's space; the loop's
+                    // `space_id` may already have moved on to the next
+                    // space by the time this packet is finished.
+                    let is_initial = builder.space == SpaceId::Initial;
                     builder.finish_and_track(now, self, sent_frames.take(), buf);
 
                     // Record when an Initial datagram was built, so the next
                     // Initial datagram is paced apart from it.
-                    if space_id == SpaceId::Initial {
+                    if is_initial {
                         self.initial_tx_at = Some(now);
-                        info!("initial pacing: recorded Initial tx at {:?}", now);
                     }
 
                     if num_datagrams == 1 {
@@ -820,7 +819,13 @@ impl Connection {
                 // datagram.
                 // Finish current packet without adding extra padding
                 if let Some(builder) = builder_storage.take() {
+                    // Same recording as the new-datagram path below: the
+                    // builder owns the packet's space.
+                    let is_initial = builder.space == SpaceId::Initial;
                     builder.finish_and_track(now, self, sent_frames.take(), buf);
+                    if is_initial {
+                        self.initial_tx_at = Some(now);
+                    }
                 }
             }
 
