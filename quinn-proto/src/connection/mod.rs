@@ -229,6 +229,11 @@ pub struct Connection {
     receiving_ecn: bool,
     /// Number of packets authenticated
     total_authed_packets: u64,
+    /// When the last Initial datagram was sent, if any.
+    ///
+    /// Initial datagrams are paced apart so a cellular/NAT path does not drop
+    /// the tail of a two-packet micro-burst carrying the ClientHello.
+    initial_tx_at: Option<Instant>,
     /// Whether the last `poll_transmit` call yielded no data because there was
     /// no outgoing application data.
     app_limited: bool,
@@ -348,6 +353,7 @@ impl Connection {
             app_limited: false,
             receiving_ecn: false,
             total_authed_packets: 0,
+            initial_tx_at: None,
 
             streams: {
                 let mut streams = StreamsState::new(
@@ -651,6 +657,23 @@ impl Connection {
                         continue;
                     }
 
+                    // Pace Initial datagrams apart. A large ClientHello spans two
+                    // Initial datagrams; sent back-to-back they form a micro-burst
+                    // whose tail some cellular/NAT paths drop. Keep the full
+                    // ClientHello and separate the datagrams instead.
+                    if space_id == SpaceId::Initial {
+                        if let Some(last) = self.initial_tx_at {
+                            if let Some(at) = last.checked_add(MIN_INITIAL_DATAGRAM_GAP) {
+                                if at > now {
+                                    self.timers.set(Timer::Pacing, at);
+                                    congestion_blocked = true;
+                                    trace!("blocked by initial pacing");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
                     // Check whether the next datagram is blocked by pacing
                     let smoothed_rtt = self.path.rtt.get();
                     let mtu = self.path.current_mtu();
@@ -718,6 +741,12 @@ impl Connection {
                     }
 
                     builder.finish_and_track(now, self, sent_frames.take(), buf);
+
+                    // Record when an Initial datagram was built, so the next
+                    // Initial datagram is paced apart from it.
+                    if space_id == SpaceId::Initial {
+                        self.initial_tx_at = Some(now);
+                    }
 
                     if num_datagrams == 1 {
                         // Set the segment size for this GSO batch to the size of the first UDP
@@ -4204,6 +4233,17 @@ const MAX_HANDSHAKE_OR_0RTT_HEADER_SIZE: usize =
 ///
 /// Chosen arbitrarily, intended to be large enough to prevent spurious connection loss.
 const KEY_UPDATE_MARGIN: u64 = 10_000;
+
+/// Minimum gap between consecutive Initial datagrams.
+///
+/// A large ClientHello (e.g. one offering a post-quantum key share) spans
+/// two Initial datagrams. Sent back-to-back, the pair forms a micro-burst
+/// whose tail some cellular/NAT paths drop, so the server never sees a
+/// complete ClientHello and stays silent. Spacing the datagrams apart keeps
+/// the full handshake (including the key share) intact while avoiding the
+/// burst. 200µs is well above the ~19µs burst interval that was observed to
+/// fail, and far below the 10ms inter-packet delay that measured worse.
+const MIN_INITIAL_DATAGRAM_GAP: Duration = Duration::from_micros(200);
 
 #[derive(Default)]
 struct SentFrames {
