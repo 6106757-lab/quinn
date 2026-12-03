@@ -1008,7 +1008,13 @@ impl Connection {
             }
 
             let last_packet_number = builder.exact_number;
+            // Same recording as the in-loop finish sites: the builder
+            // owns the packet's space.
+            let is_initial = builder.space == SpaceId::Initial;
             builder.finish_and_track(now, self, sent_frames, buf);
+            if is_initial {
+                self.initial_tx_at = Some(now);
+            }
             self.path
                 .congestion
                 .on_sent(now, buf.len() as u64, last_packet_number);
