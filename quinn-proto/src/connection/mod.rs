@@ -12,7 +12,7 @@ use frame::StreamMetaVec;
 
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use thiserror::Error;
-use tracing::{debug, error, info, trace, trace_span, warn};
+use tracing::{debug, error, trace, trace_span, warn};
 
 use crate::{
     Dir, Duration, EndpointConfig, Frame, Instant, MAX_CID_SIZE, MAX_STREAM_COUNT,
@@ -229,11 +229,6 @@ pub struct Connection {
     receiving_ecn: bool,
     /// Number of packets authenticated
     total_authed_packets: u64,
-    /// When the last Initial datagram was sent, if any.
-    ///
-    /// Initial datagrams are paced apart so a cellular/NAT path does not drop
-    /// the tail of a two-packet micro-burst carrying the ClientHello.
-    initial_tx_at: Option<Instant>,
     /// Whether the last `poll_transmit` call yielded no data because there was
     /// no outgoing application data.
     app_limited: bool,
@@ -353,7 +348,6 @@ impl Connection {
             app_limited: false,
             receiving_ecn: false,
             total_authed_packets: 0,
-            initial_tx_at: None,
 
             streams: {
                 let mut streams = StreamsState::new(
@@ -580,24 +574,6 @@ impl Connection {
                 continue;
             }
 
-            // Pace Initial datagrams apart. A large ClientHello spans two
-            // Initial datagrams; sent back-to-back they form a micro-burst
-            // whose tail some cellular/NAT paths drop. Keep the full
-            // ClientHello and separate the datagrams instead. This check
-            // sits outside the congestion-control block below because
-            // Initial CRYPTO data may not count as ack-eliciting there.
-            if space_id == SpaceId::Initial {
-                if let Some(last) = self.initial_tx_at {
-                    if let Some(at) = last.checked_add(MIN_INITIAL_DATAGRAM_GAP) {
-                        if at > now {
-                            self.timers.set(Timer::Pacing, at);
-                            info!("blocked by initial pacing");
-                            break;
-                        }
-                    }
-                }
-            }
-
             let mut ack_eliciting = !self.spaces[space_id].pending.is_empty(&self.streams)
                 || self.spaces[space_id].ping_pending
                 || self.spaces[space_id].immediate_ack_pending;
@@ -744,14 +720,7 @@ impl Connection {
                     // The builder owns the packet's space; the loop's
                     // `space_id` may already have moved on to the next
                     // space by the time this packet is finished.
-                    let is_initial = builder.space == SpaceId::Initial;
                     builder.finish_and_track(now, self, sent_frames.take(), buf);
-
-                    // Record when an Initial datagram was built, so the next
-                    // Initial datagram is paced apart from it.
-                    if is_initial {
-                        self.initial_tx_at = Some(now);
-                    }
 
                     if num_datagrams == 1 {
                         // Set the segment size for this GSO batch to the size of the first UDP
@@ -819,13 +788,7 @@ impl Connection {
                 // datagram.
                 // Finish current packet without adding extra padding
                 if let Some(builder) = builder_storage.take() {
-                    // Same recording as the new-datagram path below: the
-                    // builder owns the packet's space.
-                    let is_initial = builder.space == SpaceId::Initial;
                     builder.finish_and_track(now, self, sent_frames.take(), buf);
-                    if is_initial {
-                        self.initial_tx_at = Some(now);
-                    }
                 }
             }
 
@@ -1008,13 +971,7 @@ impl Connection {
             }
 
             let last_packet_number = builder.exact_number;
-            // Same recording as the in-loop finish sites: the builder
-            // owns the packet's space.
-            let is_initial = builder.space == SpaceId::Initial;
             builder.finish_and_track(now, self, sent_frames, buf);
-            if is_initial {
-                self.initial_tx_at = Some(now);
-            }
             self.path
                 .congestion
                 .on_sent(now, buf.len() as u64, last_packet_number);
@@ -4250,17 +4207,6 @@ const MAX_HANDSHAKE_OR_0RTT_HEADER_SIZE: usize =
 ///
 /// Chosen arbitrarily, intended to be large enough to prevent spurious connection loss.
 const KEY_UPDATE_MARGIN: u64 = 10_000;
-
-/// Minimum gap between consecutive Initial datagrams.
-///
-/// A large ClientHello (e.g. one offering a post-quantum key share) spans
-/// two Initial datagrams. Sent back-to-back, the pair forms a micro-burst
-/// whose tail some cellular/NAT paths drop, so the server never sees a
-/// complete ClientHello and stays silent. Spacing the datagrams apart keeps
-/// the full handshake (including the key share) intact while avoiding the
-/// burst. 200µs is well above the ~19µs burst interval that was observed to
-/// fail, and far below the 10ms inter-packet delay that measured worse.
-const MIN_INITIAL_DATAGRAM_GAP: Duration = Duration::from_micros(1000);
 
 #[derive(Default)]
 struct SentFrames {
