@@ -171,11 +171,21 @@ impl Pacer {
 fn optimal_capacity(smoothed_rtt: Duration, window: u64, mtu: u16) -> u64 {
     let rtt = smoothed_rtt.as_nanos().max(1);
 
-    let capacity = ((window as u128 * BURST_INTERVAL_NANOS) / rtt) as u64;
-
-    // Small bursts are less efficient (no GSO), could increase latency and don't effectively
-    // use the channel's buffer capacity. Large bursts might block the connection on sending.
-    capacity.clamp(MIN_BURST_SIZE * mtu as u64, MAX_BURST_SIZE * mtu as u64)
+    let target_capacity = ((window as u128 * BURST_INTERVAL_NANOS) / rtt) as u64;
+    // Never restrict capacity below one MTU.
+    let max_capacity = Ord::max(
+        ((window as u128 * MAX_BURST_INTERVAL_NANOS) / rtt) as u64,
+        mtu as u64,
+    );
+    // Batch the greater of `BURST_INTERVAL_NANOS` or `MIN_BURST_SIZE` worth of traffic at a
+    // time. To avoid inducing excessive latency, limit that result to at most
+    // `MAX_BURST_INTERVAL_NANOS` worth of traffic. On a slow connection a
+    // 10-datagram floor would otherwise burst far more than the link can
+    // absorb in one go, and the tail of the burst is dropped.
+    Ord::min(
+        max_capacity,
+        target_capacity.clamp(MIN_BURST_SIZE * mtu as u64, MAX_BURST_SIZE * mtu as u64),
+    )
 }
 
 /// Calculates a pacer capacity for an explicit pacing rate in bytes per second
@@ -255,8 +265,10 @@ mod tests {
         assert_eq!(pacer.capacity, MAX_BURST_SIZE * mtu as u64);
         assert_eq!(pacer.tokens, pacer.capacity);
 
+        // A tiny window cannot justify a 10-datagram burst: the burst is
+        // capped at 10ms worth of the window, never below one MTU.
         let pacer = Pacer::new(rtt, 1, mtu, now);
-        assert_eq!(pacer.capacity, MIN_BURST_SIZE * mtu as u64);
+        assert_eq!(pacer.capacity, mtu as u64);
         assert_eq!(pacer.tokens, pacer.capacity);
     }
 
