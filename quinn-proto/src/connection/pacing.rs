@@ -212,7 +212,7 @@ const BURST_INTERVAL_NANOS: u128 = 2_000_000; // 2ms
 /// Longest burst interval for a rate-paced connection
 ///
 /// Bounds how long a slow connection may send [`MIN_BURST_SIZE`] datagrams back to back.
-const MAX_BURST_INTERVAL_NANOS: u128 = 10_000_000; // 10ms
+const MAX_BURST_INTERVAL_NANOS: u128 = 20_000_000; // 20ms
 
 /// Allows some usage of GSO, and doesn't slow down the handshake.
 const MIN_BURST_SIZE: u64 = 10;
@@ -415,8 +415,8 @@ mod tests {
         let mtu = 1200;
         // 2ms at 100 Mbit/s exceeds ten datagrams
         assert_eq!(rate_capacity(12_500_000, mtu), 25_000);
-        // 10ms at 2 Mbit/s is shorter than ten datagrams
-        assert_eq!(rate_capacity(250_000, mtu), 2_500);
+        // 20ms at 2 Mbit/s is shorter than ten datagrams
+        assert_eq!(rate_capacity(250_000, mtu), 5_000);
         // Never below one datagram
         assert_eq!(rate_capacity(1, mtu), mtu as u64);
         assert_eq!(
