@@ -38,6 +38,28 @@ const HIGH_PACE_MAX_QUANTUM: u64 = 64 * 1024;
 /// 2.77) BBRStartupPacingGain; used in Startup mode for BBR.pacing_gain. <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.6.1>
 const STARTUP_PACING_GAIN: f64 = 2.773;
 
+/// Number of packet-timed round trips the early-startup cap below binds
+/// (`round_count < EARLY_CAP_ROUNDS`).
+///
+/// Why 3: the first round yields the first delivery-rate sample and the first
+/// real `min_rtt`, but a single sample is noisy (delayed ACKs, ACK
+/// compression); rounds 2-3 let the `max_bw` filter fill with real samples and
+/// `min_rtt` settle. 3 is also the horizon BBR itself uses to declare the
+/// bandwidth full (`MAX_FULL_BW_COUNT`). Counting rounds, not wall time, makes
+/// the cap scale with the link: on cellular (RTT 100-200ms) it lasts 300-600ms
+/// -- the handshake (one RTT of tiny flights) is unaffected in time and bulk
+/// ramp is delayed by at most ~0.6s, against 30s handshake timeouts today --
+/// while on fast links it vanishes within tens of milliseconds.
+const EARLY_CAP_ROUNDS: u64 = 3;
+
+/// Pacing horizon for the early-startup cap: one initial window per 10ms.
+///
+/// 10ms is the pacer's own safe-burst horizon (`MAX_BURST_INTERVAL_NANOS` in
+/// `connection::pacing`): at this rate the pacer emits at most one initial
+/// window per burst interval, so early flights stay spread out instead of
+/// hitting a small cellular buffer as one burst.
+const EARLY_CAP_INTERVAL: Duration = Duration::from_millis(10);
+
 /// default pacing gain is 1, when cruising, probing for RTT or refilling <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.6.1>
 const DEFAULT_PACING_GAIN: f64 = 1.0;
 
@@ -607,7 +629,14 @@ impl Bbr3 {
         let probe_rtt_cwnd_gain = config.probe_rtt_cwnd_gain.unwrap_or(PROBE_RTT_CWND_GAIN);
         // the calculation for initial pacing rate described here <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.6.2-5>
         let nominal_bandwidth = initial_cwnd as f64 / 0.001;
-        let pacing_rate = startup_pacing_gain * nominal_bandwidth;
+        // The upstream formula assumes a 1ms RTT, so before any real sample
+        // exists it claims ~33 MB/s for the default window -- a phantom rate
+        // that Startup then paces every flight at, bursting a small cellular
+        // buffer until the handshake times out. The early cap (one initial
+        // window per 10ms) bounds only these first rounds; the formula itself
+        // is untouched and takes over once real samples exist.
+        let pacing_rate = (startup_pacing_gain * nominal_bandwidth)
+            .min(Self::early_pacing_rate_cap(initial_cwnd));
         Self {
             smss,
             initial_cwnd,
@@ -1340,6 +1369,13 @@ impl Bbr3 {
         self.cwnd = Ord::max(self.cwnd, self.min_pipe_cwnd);
         self.bound_cwnd_for_probe_rtt();
         self.bound_cwnd_for_model();
+        // Early-startup cap (see `early_cwnd_cap`): while the delivery
+        // samples are still untrusted, an inflated early sample must not grow
+        // the flight without bound -- Startup otherwise adds every ACKed byte
+        // with no `max_inflight` bound until `full_bw_reached`.
+        if self.round_count < EARLY_CAP_ROUNDS {
+            self.cwnd = Ord::min(self.cwnd, Self::early_cwnd_cap(self.initial_cwnd));
+        }
     }
 
     /// equivalent to BBRUpdateMaxInflight <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.6.4.2-2>
@@ -1445,6 +1481,43 @@ impl Bbr3 {
         if self.full_bw_reached || rate > self.pacing_rate {
             self.pacing_rate = rate;
         }
+        // Early-startup cap (see `early_pacing_rate_cap`): before
+        // `full_bw_reached` the rate above only ever rises, so the phantom
+        // 1ms-RTT initial rate would stick for all of Startup. Clamping here
+        // -- the single place every pacing-rate update funnels through --
+        // keeps early flights spread out until real delivery samples exist.
+        if self.round_count < EARLY_CAP_ROUNDS {
+            self.pacing_rate = self
+                .pacing_rate
+                .min(Self::early_pacing_rate_cap(self.initial_cwnd));
+        }
+    }
+
+    /// Early-startup pacing-rate cap: one initial window per
+    /// [`EARLY_CAP_INTERVAL`].
+    ///
+    /// The upstream initial rate assumes a 1ms RTT and is orders of magnitude
+    /// above what a cellular link delivers, so pacing at it bursts a small
+    /// cellular buffer into loss and handshake timeouts. Capping at one window
+    /// per pacer burst interval keeps early bursts to a single initial window
+    /// while staying fast enough that the handshake (a few kilobytes) is
+    /// unaffected; the cap is derived from `initial_cwnd`, so it scales if the
+    /// configured window changes, and it vanishes after [`EARLY_CAP_ROUNDS`]
+    /// rounds, when the pacing rate is recomputed from measured bandwidth.
+    fn early_pacing_rate_cap(initial_cwnd: u64) -> f64 {
+        initial_cwnd as f64 / EARLY_CAP_INTERVAL.as_secs_f64()
+    }
+
+    /// Early-startup cwnd cap: four initial windows.
+    ///
+    /// Startup doubles the window each round (12 -> 24 -> 48 KB for the
+    /// default window), so the cap only bites from the third doubling onward,
+    /// bounding the flight while ACKs bunch and delivery samples are still
+    /// untrusted. It never stalls a healthy connection: 48 KB at the capped
+    /// pacing rate takes 40ms to emit, well within one cellular RTT. Like the
+    /// pacing cap it vanishes after [`EARLY_CAP_ROUNDS`] rounds.
+    fn early_cwnd_cap(initial_cwnd: u64) -> u64 {
+        4 * initial_cwnd
     }
 
     /// equivalent to BBRSetSendQuantum <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.6.3>
@@ -2270,6 +2343,148 @@ mod test {
         assert!(
             err < 0.02,
             "max_bw {max_bw} not within 2% of simulated {BW} (rel err {err})"
+        );
+    }
+
+    /// Early-startup cap: the initial pacing rate is bounded at construction.
+    ///
+    /// Upstream BBRv3 derives its initial pacing rate from a 1ms-RTT assumption
+    /// (`initial_cwnd / 1ms * STARTUP_PACING_GAIN` ~= 33.3 MB/s for the default
+    /// 12000-byte window), which on cellular (real RTT 100-200ms, far less
+    /// bandwidth) is a phantom rate: Startup paces every flight at 266 Mbit/s
+    /// into a small buffer until the handshake times out. The early cap bounds
+    /// the initial rate to one initial window per 10ms (the pacer's own
+    /// `MAX_BURST_INTERVAL_NANOS` horizon), i.e. 1.2 MB/s for the default
+    /// window, without touching any upstream gain or formula.
+    #[test]
+    fn early_cap_bounds_initial_pacing_rate_and_keeps_startup_gains() {
+        let bbr = Bbr3::new(Arc::new(Bbr3Config::default()), 1200);
+        let initial_cwnd = bbr.initial_cwnd;
+        assert_eq!(initial_cwnd, 12_000);
+        // Sanity: the uncapped upstream rate this cap guards against.
+        let uncapped = STARTUP_PACING_GAIN * initial_cwnd as f64 / 0.001;
+        assert!(
+            (uncapped - 33_276_000.0).abs() < 1.0,
+            "uncapped initial pacing rate {uncapped} is not the expected ~33.3 MB/s"
+        );
+        // One initial window per 10ms, not the phantom 33.3 MB/s.
+        let capped = initial_cwnd as f64 / 0.010;
+        assert!(
+            (bbr.pacing_rate - capped).abs() < 1.0,
+            "initial pacing_rate {} is not the early cap {capped}",
+            bbr.pacing_rate
+        );
+        assert_eq!(bbr.window(), initial_cwnd);
+        assert_eq!(bbr.round_count, 0);
+        // The upstream formulas are untouched: gains keep their draft values.
+        assert_eq!(STARTUP_PACING_GAIN, 2.773);
+        assert_eq!(DEFAULT_CWND_GAIN, 2.0);
+        assert_eq!(bbr.pacing_gain, STARTUP_PACING_GAIN);
+        assert_eq!(bbr.cwnd_gain, DEFAULT_CWND_GAIN);
+    }
+
+    /// Early-startup cap: the clamp binds only the first 3 packet-timed rounds,
+    /// then BBR behaves exactly as upstream.
+    ///
+    /// Drives the A.1 simulator (constant 100 Mbit/s link, 100ms RTT, infinite
+    /// buffer). While `round_count < 3` the pacing rate must stay at or below
+    /// one initial window per 10ms and cwnd at or below 4 initial windows; once
+    /// round 3 starts, the pacing rate must rise above the cap to exactly the
+    /// untouched upstream formula (`STARTUP_PACING_GAIN * bw * 0.99`) with the
+    /// draft gains, cwnd must grow past its early cap, and the flow must still
+    /// discover the full bottleneck bandwidth and exit STARTUP to DRAIN with
+    /// `max_bw` within 2% of the link, i.e. steady state is unaffected.
+    #[test]
+    fn early_cap_releases_after_three_rounds_and_startup_discovers_bandwidth() {
+        /// packet size in bytes
+        const MSS: u64 = 1200;
+        /// simulated bottleneck bandwidth: 100 Mbit/s in bytes/sec
+        const BW: f64 = 12_500_000.0;
+        /// Simulated propagation RTT (100ms), matching A.1.
+        const RTT_NS: u64 = 100_000_000;
+        /// Number of packet-timed rounds the early cap binds.
+        const EARLY_ROUNDS: u64 = 3;
+
+        let mut sim = Sim::new(Bbr3Config::default(), MSS, BW, RTT_NS);
+        assert_eq!(sim.bbr.state, BbrState::Startup);
+        let initial_cwnd = sim.bbr.initial_cwnd;
+        let pacing_cap = initial_cwnd as f64 / 0.010;
+        let cwnd_cap = 4 * initial_cwnd;
+
+        // Per-ACK snapshots: (round_count, is_startup, pacing_rate, cwnd, bw,
+        // pacing_gain).
+        let mut snapshots: Vec<(u64, bool, f64, u64, f64, f64)> = Vec::new();
+        let mut drained_max_bw: Option<f64> = None;
+        sim.run(
+            1_000_000,
+            |_| ControlFlow::Continue(()),
+            |bbr, _now_ns, _inflight, _pn| {
+                snapshots.push((
+                    bbr.round_count,
+                    bbr.state == BbrState::Startup,
+                    bbr.pacing_rate,
+                    bbr.cwnd,
+                    bbr.bw,
+                    bbr.pacing_gain,
+                ));
+                if bbr.state == BbrState::Drain {
+                    drained_max_bw = Some(bbr.max_bw);
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            },
+        );
+
+        // Steady state is unaffected: the flow still exits STARTUP to DRAIN
+        // with an accurate bandwidth estimate, exactly as A.1.
+        let max_bw = drained_max_bw.expect("BBR never left STARTUP");
+        let err = (max_bw - BW).abs() / BW;
+        assert!(
+            err < 0.02,
+            "max_bw {max_bw} not within 2% of simulated {BW} (rel err {err})"
+        );
+
+        // The cap binds throughout the first EARLY_ROUNDS rounds.
+        for (round, _, pacing_rate, cwnd, _, _) in &snapshots {
+            if *round < EARLY_ROUNDS {
+                assert!(
+                    *pacing_rate <= pacing_cap,
+                    "round {round}: pacing_rate {pacing_rate} above early cap {pacing_cap}"
+                );
+                assert!(
+                    *cwnd <= cwnd_cap,
+                    "round {round}: cwnd {cwnd} above early cap {cwnd_cap}"
+                );
+            }
+        }
+
+        // Once the early rounds end, the pacing rate rises above the cap to
+        // exactly the untouched upstream formula for the measured bandwidth.
+        let released = snapshots
+            .iter()
+            .find(|(round, startup, pacing_rate, _, _, _)| {
+                *round >= EARLY_ROUNDS && *startup && *pacing_rate > pacing_cap
+            });
+        let (round, _, pacing_rate, _, bw, pacing_gain) = released
+            .expect("pacing rate never rose above the early cap once the early rounds ended");
+        assert_eq!(
+            *pacing_gain, STARTUP_PACING_GAIN,
+            "round {round}: pacing_gain {pacing_gain} is not the upstream STARTUP gain"
+        );
+        let expected = STARTUP_PACING_GAIN * bw * (100.0 - PACING_MARGIN_PERCENT) / 100.0;
+        let rel_err = (pacing_rate - expected).abs() / expected;
+        assert!(
+            rel_err < 0.05,
+            "round {round}: pacing_rate {pacing_rate} != upstream formula {expected} \
+             (bw {bw}) after the cap released"
+        );
+
+        // The cwnd cap is gone too: the window grows past 4 initial windows.
+        assert!(
+            snapshots
+                .iter()
+                .any(|(round, _, _, cwnd, _, _)| *round >= EARLY_ROUNDS && *cwnd > cwnd_cap),
+            "cwnd never grew past the early cap {cwnd_cap} after round {EARLY_ROUNDS}"
         );
     }
 
