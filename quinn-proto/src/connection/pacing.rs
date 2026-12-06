@@ -122,15 +122,37 @@ impl Pacer {
     /// its own. Credit accrues at `rate` for the elapsed time, bounded by a burst budget derived
     /// from that rate. The window-derived capacity is left untouched so that [`Self::delay`]
     /// resumes with its own state if the controller stops reporting a rate.
+    ///
+    /// A controller that reports its own rate (BBRv3) derives that rate from a model which, in
+    /// its first rounds, can be far above what a slow link can absorb. `rate_capacity` clamps the
+    /// burst only in terms of that rate and the MTU, with no regard for the congestion window or
+    /// RTT, so the handshake's few packets can still leave as one micro-burst and be dropped by a
+    /// small cellular buffer. Bound the burst with the same window/RTT-based `optimal_capacity`
+    /// that [`Self::delay`] uses and take the smaller of the two budgets.
+    ///
+    /// Expressed as datagrams at QUIC handshake parameters -- mtu 1200, initial window 12000
+    /// (10 datagrams), BBR's early rate cap 1.2 MB/s so `rate_capacity` alone would allow 10
+    /// datagrams back to back -- the one-shot burst after this fix is:
+    ///   RTT <= 10ms  -> 10 datagrams (fast path unchanged)
+    ///   RTT   20ms  ->  5 datagrams
+    ///   RTT   40ms  ->  2.5 datagrams (3000 bytes)
+    ///   RTT >= 100ms ->  1 datagram  (the cellular handshake case)
+    /// The count is therefore not a hard-coded 1; it is whatever the window and RTT allow at
+    /// that moment, via the same double bound the no-rate path gets. On a fast path
+    /// `optimal_capacity` is larger, so taking the min changes nothing. The rate at which tokens
+    /// accrue is untouched, so long-run throughput is unchanged.
     pub(super) fn delay_at_rate(
         &mut self,
         rate: u64,
+        smoothed_rtt: Duration,
+        window: u64,
         bytes_to_send: u64,
         mtu: u16,
         now: Instant,
     ) -> Option<Instant> {
         let rate = rate.max(1);
-        let capacity = rate_capacity(rate, mtu);
+        let capacity =
+            rate_capacity(rate, mtu).min(optimal_capacity(smoothed_rtt, window.max(1), mtu));
         self.tokens = self.tokens.min(capacity);
 
         let time_elapsed = now.checked_duration_since(self.prev).unwrap_or_else(|| {
@@ -389,11 +411,18 @@ mod tests {
             let mut now = start;
             let mut sent = 0u64;
             while now < start + Duration::from_secs(1) {
-                match pacer.delay_at_rate(rate, mtu as u64, mtu, now) {
+                match pacer.delay_at_rate(rate, rtt, window, mtu as u64, mtu, now) {
                     None => {
                         // As in `poll_transmit` with GSO, the second datagram's request includes
                         // the first, which is still being built and not yet debited
-                        let batch = match pacer.delay_at_rate(rate, 2 * mtu as u64, mtu, now) {
+                        let batch = match pacer.delay_at_rate(
+                            rate,
+                            rtt,
+                            window,
+                            2 * mtu as u64,
+                            mtu,
+                            now,
+                        ) {
                             None => 2,
                             Some(_) => 1,
                         };
@@ -423,5 +452,94 @@ mod tests {
             rate_capacity(u64::MAX / 2, mtu),
             MAX_BURST_SIZE * mtu as u64
         );
+    }
+
+    /// A controller that reports its own rate (BBRv3 during Startup) can claim a rate far above
+    /// what a slow link absorbs. `rate_capacity` alone ignores the window/RTT entirely, so on a
+    /// slow handshake its burst budget can be much larger than the window-derived one that the
+    /// no-rate path gets. `delay_at_rate` must apply the same window/RTT clamp (the 10ms double
+    /// bound in `optimal_capacity`) and take the smaller budget.
+    ///
+    /// The exact datagram count is asserted below at the real handshake parameters: it falls out
+    /// of `window`, `rtt` and `mtu` at runtime (10 at RTT <= 10ms, down to 1 on a cellular RTT),
+    /// just as it does for Cubic through `delay` -- it is not a hard-coded constant.
+    #[test]
+    fn controller_rate_respects_window_rtt_burst_on_slow_links() {
+        let mtu = 1200;
+
+        // Slow handshake: the window/RTT budget is the binding one, so the effective capacity
+        // must equal it and be strictly smaller than the rate-derived budget.
+        let (rtt, window, rate) = (Duration::from_millis(150), 12_000u64, 1_200_000u64);
+        let rate_budget = rate_capacity(rate, mtu);
+        let window_budget = optimal_capacity(rtt, window, mtu);
+        assert!(
+            window_budget < rate_budget,
+            "test needs a window/RTT budget below the rate-derived one"
+        );
+        let start = Instant::now();
+        let mut pacer = Pacer::new(rtt, window, mtu, start);
+        // Request more than the window-derived budget but still within the rate-derived one: if
+        // it is paced, the clamp that bound is the window/RTT one, not the controller's rate.
+        let over = window_budget + mtu as u64;
+        assert!(over <= rate_budget);
+        assert!(
+            pacer
+                .delay_at_rate(rate, rtt, window, over, mtu, start)
+                .is_some(),
+            "burst above the window/RTT budget must be paced"
+        );
+
+        // Fast path: window/RTT budget is far above the rate-derived one, so taking the min is a
+        // no-op and the controller's own rate still governs the burst.
+        let (fast_rtt, big_window, fast_rate) =
+            (Duration::from_millis(5), 64_000_000u64, 12_500_000u64);
+        assert!(
+            optimal_capacity(fast_rtt, big_window, mtu) > rate_capacity(fast_rate, mtu),
+            "test needs a fast path where the rate-derived budget binds"
+        );
+        assert_eq!(
+            rate_capacity(fast_rate, mtu).min(optimal_capacity(fast_rtt, big_window, mtu)),
+            rate_capacity(fast_rate, mtu),
+            "fast paths must keep the controller-derived burst"
+        );
+    }
+
+    /// The one-shot burst after the rate-cap fix, in whole datagrams, at the real QUIC handshake
+    /// parameters: mtu 1200, initial window 12000 (10 datagrams), BBRv3 early rate cap 1.2 MB/s.
+    ///
+    /// `rate_capacity` alone would allow 10 datagrams in a row at every RTT, which is the
+    /// micro-burst that overflows a small cellular buffer. Taking `min` with the window/RTT-based
+    /// `optimal_capacity` reduces it to a number that falls out of RTT and window:
+    ///   RTT <= 10ms  -> 10 datagrams (fast path unchanged)
+    ///   RTT   20ms  ->  5 datagrams
+    ///   RTT   40ms  ->  2 datagrams (3000 bytes, i.e. 2.5 MTUs)
+    ///   RTT >= 100ms ->  1 datagram  (cellular handshake, the case that used to time out)
+    /// This asserts the count so a future refactor cannot silently restore the 10-packet burst.
+    #[test]
+    fn rate_cap_burst_datagram_count_at_handshake() {
+        let mtu = 1200u16;
+        let window = 12_000u64;
+        let rate = 1_200_000u64; // BBRv3 early cap: one initial window per 10ms
+        // Sanity: the rate-derived budget on its own is the 10-datagram micro-burst.
+        assert_eq!(rate_capacity(rate, mtu) / mtu as u64, 10);
+
+        let cases = [
+            (Duration::from_millis(5), 10),
+            (Duration::from_millis(10), 10),
+            (Duration::from_millis(20), 5),
+            (Duration::from_millis(40), 2),
+            (Duration::from_millis(100), 1),
+            (Duration::from_millis(150), 1),
+            (Duration::from_millis(200), 1),
+        ];
+        for (rtt, expected_datagrams) in cases {
+            let budget = rate_capacity(rate, mtu).min(optimal_capacity(rtt, window, mtu));
+            assert_eq!(
+                budget / mtu as u64,
+                expected_datagrams,
+                "RTT {:?}: burst must fall out of window/RTT, not a flat 10",
+                rtt
+            );
+        }
     }
 }

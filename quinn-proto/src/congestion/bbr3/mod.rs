@@ -635,6 +635,16 @@ impl Bbr3 {
         // buffer until the handshake times out. The early cap (one initial
         // window per 10ms) bounds only these first rounds; the formula itself
         // is untouched and takes over once real samples exist.
+        //
+        // This cap limits the rate at which pacing credit accrues -- how fast
+        // packets are released *over time*. It is complementary to, and does
+        // not replace, the pacer's burst-size clamp in `connection::pacing`
+        // (`delay_at_rate` taking the min with `optimal_capacity`), which
+        // limits how many packets may leave *at once*. Capping only the burst
+        // while leaving this rate at the phantom value still emits one packet
+        // every few tens of microseconds on a slow link, which a small buffer
+        // cannot absorb; capping only this rate still permits a ten-datagram
+        // burst at handshake. Both layers are required.
         let pacing_rate = (startup_pacing_gain * nominal_bandwidth)
             .min(Self::early_pacing_rate_cap(initial_cwnd));
         Self {

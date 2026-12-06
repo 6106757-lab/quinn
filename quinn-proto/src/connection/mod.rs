@@ -655,10 +655,14 @@ impl Connection {
                     let smoothed_rtt = self.path.rtt.get();
                     let mtu = self.path.current_mtu();
                     let delay = match metrics.pacer_rate {
-                        Some(rate) => self
-                            .path
-                            .pacing
-                            .delay_at_rate(rate, bytes_to_send, mtu, now),
+                        Some(rate) => self.path.pacing.delay_at_rate(
+                            rate,
+                            smoothed_rtt,
+                            self.path.congestion.window(),
+                            bytes_to_send,
+                            mtu,
+                            now,
+                        ),
                         None => self.path.pacing.delay(
                             smoothed_rtt,
                             bytes_to_send,
